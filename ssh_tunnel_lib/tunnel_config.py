@@ -22,3 +22,4 @@ class TunnelConfig:
     proxy:              Optional[Dict[str, Any]] = None
     keepalive_interval: int                    = 0
     name:               Optional[str]          = None
+    teleport:           Optional[Dict[str, Any]] = None   # {'cluster', 'proxy', 'user', 'mfa'}; None = plain SSH

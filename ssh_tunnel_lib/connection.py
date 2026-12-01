@@ -9,6 +9,7 @@ from typing import Callable, Optional
 
 import paramiko
 
+from ssh_tunnel_lib import teleport
 from ssh_tunnel_lib.handlers import open_ssh_socket
 from ssh_tunnel_lib.tunnel_config import TunnelConfig
 
@@ -112,32 +113,43 @@ class SSHConnection:
         known_hosts_file: str = KNOWN_HOSTS_FILE,
     ) -> 'SSHConnection':
         """Establish an SSH connection as described by *config*."""
+        tele = config.teleport
         pkey: Optional[paramiko.PKey] = None
-        if config.key_filename:
+        if tele:
+            teleport.require_session(tele)
+            pkey = teleport.load_teleport_key(tele)  # None -> fall back on the SSH agent
+        elif config.key_filename:
             pkey = _load_private_key(config.key_filename, config.passphrase)
 
         client: Optional[paramiko.SSHClient] = None
         for _attempt in range(2):
-            sock = open_ssh_socket(config.hostname, config.port, config.proxy, timeout)
+            if tele:
+                sock = teleport.open_teleport_socket(tele, config.hostname, config.port, config.username)
+            else:
+                sock = open_ssh_socket(config.hostname, config.port, config.proxy, timeout)
             client = paramiko.SSHClient()
-            try:
-                client.load_host_keys(known_hosts_file)
-            except FileNotFoundError:
-                pass
-            client.set_missing_host_key_policy(
-                InteractiveHostKeyPolicy(host_key_callback, known_hosts_file)
-            )
+            if tele:
+                # The Teleport proxy authenticates the node with the cluster CA, so known_hosts does not apply.
+                client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            else:
+                try:
+                    client.load_host_keys(known_hosts_file)
+                except FileNotFoundError:
+                    pass
+                client.set_missing_host_key_policy(
+                    InteractiveHostKeyPolicy(host_key_callback, known_hosts_file)
+                )
             try:
                 client.connect(
                     config.hostname, config.port, config.username,
-                    password=config.password,
+                    password=None if tele else config.password,
                     pkey=pkey,
                     key_filename=None,
-                    passphrase=config.passphrase,
+                    passphrase=None if tele else config.passphrase,
                     timeout=timeout,
                     sock=sock,
-                    allow_agent=config.allow_agent,
-                    look_for_keys=config.look_for_keys,
+                    allow_agent=(pkey is None) if tele else config.allow_agent,
+                    look_for_keys=False if tele else config.look_for_keys,
                 )
                 break  # connected successfully
             except paramiko.BadHostKeyException as exc:
@@ -166,6 +178,10 @@ class SSHConnection:
                 kh.add(hosts_key, exc.key.get_name(), exc.key)
                 kh.save(known_hosts_file)
                 logger.info('Host key updated for %s, retrying connection', exc.hostname)
+            except Exception:
+                if tele:
+                    sock.close()  # lets the tsh subprocess exit
+                raise
 
         transport = client.get_transport()
         if config.keepalive_interval > 0 and transport is not None:

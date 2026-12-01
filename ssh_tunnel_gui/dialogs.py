@@ -145,9 +145,42 @@ class TunnelConfigDialog(QDialog):
         form.addRow('Profile name:', self._name)
         form.addRow('Auto-start:', self._auto_start)
 
+        # ---- Connection type ----
+        conn_box = QGroupBox('Connection type')
+        conn_hl = QHBoxLayout(conn_box)
+        self._rb_ssh      = QRadioButton('SSH')
+        self._rb_teleport = QRadioButton('Teleport (tsh)')
+        self._rb_ssh.setChecked(True)
+        conn_hl.addWidget(self._rb_ssh)
+        conn_hl.addWidget(self._rb_teleport)
+        main_layout.addWidget(conn_box)
+
+        # ---- Teleport ----
+        tele_box = QGroupBox('Teleport')
+        tele_form = QFormLayout(tele_box)
+        self._tele_cluster = QLineEdit()
+        self._tele_cluster.setPlaceholderText('mycluster.example.com')
+        self._tele_proxy = QLineEdit()
+        self._tele_proxy.setPlaceholderText('proxy.example.com (optional, defaults to the cluster)')
+        self._tele_user = QLineEdit()
+        self._tele_user.setPlaceholderText('Teleport identity, e.g. first.last@example.com')
+        self._tele_mfa = QComboBox()
+        # Passed to 'tsh login --mfa-mode'; tsh asks for the code or opens the browser in its own terminal.
+        self._tele_mfa.addItem('Automatic (tsh decides)', 'auto')
+        self._tele_mfa.addItem('TOTP code (typed in the tsh terminal)', 'otp')
+        self._tele_mfa.addItem('Browser (SSO)', 'browser')
+        tele_form.addRow('Cluster:', self._tele_cluster)
+        tele_form.addRow('Proxy address:', self._tele_proxy)
+        tele_form.addRow('Teleport user:', self._tele_user)
+        tele_form.addRow('Login method:', self._tele_mfa)
+        main_layout.addWidget(tele_box)
+        self._conn_box = conn_box
+        self._tele_box = tele_box
+
         # ---- SSH server ----
         ssh_box = QGroupBox('SSH Server')
         ssh_form = QFormLayout(ssh_box)
+        self._ssh_form = ssh_form
         self._host = QLineEdit()
         self._port = QSpinBox(); self._port.setRange(1, 65535); self._port.setValue(22)
         self._user = QLineEdit()
@@ -158,6 +191,7 @@ class TunnelConfigDialog(QDialog):
 
         # ---- Authentication ----
         auth_box = QGroupBox('Authentication')
+        self._auth_box = auth_box
         auth_form = QFormLayout(auth_box)
         self._use_agent = QCheckBox('Use SSH Agent')
         self._use_agent.setChecked(True)
@@ -310,15 +344,24 @@ class TunnelConfigDialog(QDialog):
         main_layout.addWidget(btns)
 
         self._on_type_changed()  # Set initial visibility
+        self._rb_teleport.toggled.connect(self._on_conn_changed)
 
         if locked:
-            for widget in (ssh_box, auth_box, fwd_box, proxy_box, self._keepalive):
+            for widget in (conn_box, tele_box, ssh_box, auth_box, fwd_box, proxy_box, self._keepalive):
                 widget.setEnabled(False)
 
         # ---- Pre-fill from initial ----
         if initial:
             self._name.setText(name or '')
             self._auto_start.setChecked(initial.get('auto_start', True))
+            tele = initial.get('teleport')
+            if tele:
+                self._rb_teleport.setChecked(True)
+                self._tele_cluster.setText(tele.get('cluster', ''))
+                self._tele_proxy.setText(tele.get('proxy', ''))
+                self._tele_user.setText(tele.get('user', ''))
+                idx = self._tele_mfa.findData(tele.get('mfa', 'auto'))
+                self._tele_mfa.setCurrentIndex(idx if idx >= 0 else 0)  # unknown methods fall back on 'auto'
             self._host.setText(initial.get('host', ''))
             self._port.setValue(initial.get('port', 22))
             self._user.setText(initial.get('username', ''))
@@ -358,6 +401,7 @@ class TunnelConfigDialog(QDialog):
             self._auto_reconnect.setChecked(initial.get('auto_reconnect', True))
         elif hasattr(parent, 'profiles'):
             self._name.setText(f'profile_{len(parent.profiles)+1}')  # type: ignore[union-attr]
+        self._on_conn_changed()
 
     def _browse_key(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, 'Select private key')
@@ -386,6 +430,13 @@ class TunnelConfigDialog(QDialog):
         self._manual_widget.setVisible(manual)
         self._tunnel_combo.setEnabled(not manual and self._rb_use_tunnel.isEnabled())
 
+    def _on_conn_changed(self) -> None:
+        tele = self._rb_teleport.isChecked()
+        self._tele_box.setVisible(tele)
+        self._auth_box.setVisible(not tele)
+        self._ssh_form.labelForField(self._host).setText('Node:' if tele else 'Host:')
+        self._ssh_form.labelForField(self._user).setText('Login on node:' if tele else 'Username:')
+
     def _on_type_changed(self) -> None:
         show = self._rb_local.isChecked() or self._rb_remote.isChecked()
         self._dest_host.setVisible(show)
@@ -406,6 +457,19 @@ class TunnelConfigDialog(QDialog):
         if (self._rb_local.isChecked() or self._rb_remote.isChecked()) and not self._dest_host.text().strip():
             QMessageBox.warning(self, 'Error', 'Destination host is required for this forward type.')
             return
+        if self._rb_teleport.isChecked():
+            if not (self._tele_cluster.text().strip() or self._tele_proxy.text().strip()):
+                QMessageBox.warning(self, 'Error', 'Teleport cluster or proxy address is required.')
+                return
+            if not self._tele_user.text().strip():
+                QMessageBox.warning(self, 'Error', 'Teleport user is required.')
+                return
+            if self._proxy_enable.isChecked():
+                QMessageBox.warning(
+                    self, 'Error',
+                    'A Teleport profile cannot use a proxy or a parent tunnel.\n'
+                    'Uncheck "Enable proxy" first.')
+                return
         self.accept()
 
     @property
@@ -415,6 +479,14 @@ class TunnelConfigDialog(QDialog):
         else:                             ft = 'dynamic'
         proxy: Optional[Dict[str, Any]] = None
         new_parent: Optional[str] = None
+        teleport: Optional[Dict[str, Any]] = None
+        if self._rb_teleport.isChecked():
+            teleport = {
+                'cluster': self._tele_cluster.text().strip(),
+                'proxy':   self._tele_proxy.text().strip(),
+                'user':    self._tele_user.text().strip(),
+                'mfa':     self._tele_mfa.currentData(),
+            }
         if self._proxy_enable.isChecked():
             if self._rb_use_tunnel.isChecked() and self._rb_use_tunnel.isEnabled():
                 new_parent = self._tunnel_combo.currentText() or None
@@ -435,9 +507,9 @@ class TunnelConfigDialog(QDialog):
             'port':               self._port.value(),
             'username':           self._user.text().strip(),
             'use_agent':          self._use_agent.isChecked(),
-            'password':           self._password.text() or None,
-            'keyfile':            self._keyfile.text().strip() or None,
-            'passphrase':         self._passphrase.text() or None,
+            'password':           None if teleport else (self._password.text() or None),
+            'keyfile':            None if teleport else (self._keyfile.text().strip() or None),
+            'passphrase':         None if teleport else (self._passphrase.text() or None),
             'forward_type':       ft,
             'bind_addr':          self._bind_addr.text().strip() or '127.0.0.1',
             'bind_port':          self._bind_port.value(),
@@ -447,6 +519,7 @@ class TunnelConfigDialog(QDialog):
             'parent':             new_parent,
             'keepalive_interval': self._keepalive.value(),
             'auto_reconnect':     self._auto_reconnect.isChecked(),
+            'teleport':           teleport,
         }
 
 
@@ -581,12 +654,15 @@ class ImportConflictDialog(QDialog):
         ('passphrase',         'Passphrase'),
         ('auto_reconnect',     'Auto-reconnect'),
         ('keepalive_interval', 'Keepalive (s)'),
+        ('teleport',           'Teleport'),
     ]
 
     @staticmethod
     def _fmt(key: str, val: Any) -> str:
         if key in ('password', 'passphrase'):
             return '(set)' if val else '(not set)'
+        if key == 'teleport':
+            return f"{val.get('user', '')} @ {val.get('cluster') or val.get('proxy', '')}" if val else '—'
         if val is None or val == '':
             return '—'
         return str(val)

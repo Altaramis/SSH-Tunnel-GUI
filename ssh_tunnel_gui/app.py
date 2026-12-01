@@ -9,7 +9,7 @@ import logging.handlers
 import os
 import threading
 import time
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional
 
 from PyQt6.QtCore import QPoint, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QBrush, QColor, QCursor, QIcon, QPalette, QPen, QPolygon
@@ -25,7 +25,7 @@ from cryptography.fernet import InvalidToken
 
 import paramiko
 
-from ssh_tunnel_lib import SSHManager, TunnelConfig
+from ssh_tunnel_lib import SSHManager, TunnelConfig, teleport
 from ssh_tunnel_lib.connection import KNOWN_HOSTS_FILE, _fingerprint, _load_private_key
 from ssh_tunnel_gui.encryption import EncryptionManager
 from ssh_tunnel_gui.log_handler import LOG_FORMAT, attach_buffer, make_log_buffer
@@ -43,7 +43,7 @@ LOGGER = logging.getLogger('ssh_tunnel_table')
 _PROFILE_CMP_FIELDS = (
     'host', 'port', 'username', 'forward_type', 'bind_addr', 'bind_port',
     'remote_host', 'remote_port', 'use_agent', 'password', 'keyfile',
-    'passphrase', 'auto_reconnect', 'keepalive_interval',
+    'passphrase', 'auto_reconnect', 'keepalive_interval', 'teleport',
 )
 
 
@@ -301,7 +301,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle(f'SSH Tunnel GUI {__version__}')
+        self.setWindowTitle(f'SSH Tunnel GUI v{__version__}')
         self.setMinimumSize(900, 400)
 
         _app = QApplication.instance()
@@ -803,9 +803,14 @@ class MainWindow(QMainWindow):
     def _make_tunnel_config(self, prof_name: str, cfg: Dict[str, Any]) -> TunnelConfig:
         """Build a TunnelConfig; children inherit parent bind as SOCKS5 proxy."""
         parent_name = cfg.get('parent')
-        if parent_name and parent_name in self.profiles:
+        tele: Optional[Dict[str, Any]] = None
+        if cfg.get('teleport'):
+            # A Teleport profile is always a root: tsh cannot go through a SOCKS5 parent.
+            tele = dict(cfg['teleport'], tsh_path=self._config.get('tsh_path', ''))
+            proxy: Optional[Dict[str, Any]] = None
+        elif parent_name and parent_name in self.profiles:
             parent_cfg = self.profiles[parent_name]
-            proxy: Optional[Dict[str, Any]] = {
+            proxy = {
                 'proxy_type': 'socks5',
                 'addr': parent_cfg.get('bind_addr', '127.0.0.1'),
                 'port': parent_cfg.get('bind_port', 1080),
@@ -829,6 +834,7 @@ class MainWindow(QMainWindow):
             proxy=proxy,
             keepalive_interval=cfg.get('keepalive_interval', 0),
             name=prof_name,
+            teleport=tele,
         )
 
     def _select_profile(self, prof_name: str) -> None:
@@ -973,7 +979,8 @@ class MainWindow(QMainWindow):
             bind,        # 4: Bind Port
             arrow,       # 5: ⇄  _COL_ARROW
             dest,        # 6: Target
-            f"{cfg.get('username','')}@{cfg.get('host','')}:{cfg.get('port','')}",  # 7
+            ('[tsh] ' if cfg.get('teleport') else '')
+            + f"{cfg.get('username','')}@{cfg.get('host','')}:{cfg.get('port','')}",  # 7
             proxy_str,   # 8: Proxy
             '',          # 9: ⚙ (cell widget)
         ]
@@ -1065,7 +1072,7 @@ class MainWindow(QMainWindow):
     def _sync_child_proxy(self, prof_name: str) -> bool:
         """Set child's stored proxy to parent's bind if different. Returns True if changed."""
         cfg = self.profiles.get(prof_name)
-        if not cfg:
+        if not cfg or cfg.get('teleport'):
             return False
         parent_name = cfg.get('parent')
         if not parent_name or parent_name not in self.profiles:
@@ -1106,6 +1113,7 @@ class MainWindow(QMainWindow):
         """Sync profiles from tree after drag-drop; validate that all parents are Dynamic."""
         new_parents: Dict[str, Optional[str]] = {}
         new_orders:  Dict[str, int]           = {}
+        refused_teleport: List[str] = []
 
         def _sync(node: QTreeWidgetItem, parent_name: Optional[str], order: int) -> None:
             name = node.data(0, Qt.ItemDataRole.UserRole)
@@ -1116,6 +1124,10 @@ class MainWindow(QMainWindow):
                 if self.profiles.get(parent_name, {}).get('forward_type', 'dynamic') != 'dynamic':
                     # Drop onto non-Dynamic: become sibling instead of child
                     effective_parent = self.profiles.get(parent_name, {}).get('parent')
+            if effective_parent is not None and self.profiles.get(name, {}).get('teleport'):
+                # tsh cannot go through a SOCKS5 parent: a Teleport profile stays at root level
+                effective_parent = None
+                refused_teleport.append(name)
             new_parents[name] = effective_parent
             new_orders[name]  = order
             for i in range(node.childCount()):
@@ -1132,6 +1144,11 @@ class MainWindow(QMainWindow):
         self._sync_all_child_proxies()
         self._save_profiles()
         self._repopulate_tree()
+        if refused_teleport:
+            QMessageBox.information(
+                self, 'Teleport',
+                'A Teleport profile cannot be a child tunnel; it was kept at root level:\n'
+                + '\n'.join(f'  • {n}' for n in refused_teleport))
 
     # ------------------------------------------------------------------ Click handling
 
@@ -1163,7 +1180,7 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         menu.addAction('Config',    lambda: self._edit_profile(prof_name))
         act_proxy = menu.addAction('Proxy', lambda: self._edit_proxy(prof_name))
-        act_proxy.setEnabled(not has_parent)
+        act_proxy.setEnabled(not has_parent and not cfg.get('teleport'))
         menu.addAction('Duplicate', lambda: self._duplicate_profile(prof_name))
         menu.addSeparator()
         menu.addAction('Set parent…',    lambda: self._set_parent_dialog(prof_name))
@@ -1350,6 +1367,10 @@ class MainWindow(QMainWindow):
         self._repopulate_tree()
 
     def _set_parent_dialog(self, prof_name: str) -> None:
+        if self.profiles.get(prof_name, {}).get('teleport'):
+            QMessageBox.information(self, 'Set parent',
+                                    'A Teleport profile cannot have a parent tunnel.')
+            return
         candidates = [
             n for n, c in self.profiles.items()
             if n != prof_name
@@ -1611,7 +1632,7 @@ class MainWindow(QMainWindow):
     def _ensure_passphrase(self, prof_name: str, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """If the key file needs a passphrase not yet stored, prompt the user. Returns None on cancel."""
         keyfile = cfg.get('keyfile')
-        if not keyfile or cfg.get('passphrase'):
+        if not keyfile or cfg.get('passphrase') or cfg.get('teleport'):
             return cfg
         try:
             _load_private_key(keyfile, None)
@@ -1630,6 +1651,25 @@ class MainWindow(QMainWindow):
         cfg = cfg.copy()
         cfg['passphrase'] = pwd or None
         return cfg
+
+    def _ensure_teleport_session(self, prof_name: str, cfg: Dict[str, Any]) -> Optional[Callable[[], None]]:
+        """Log in to Teleport when the session is missing or expired (main thread only).
+
+        Returns a callable for the worker thread to run before connecting (it waits for the
+        login done in the tsh terminal to finish), or None when the login could not be started.
+        """
+        tele = dict(cfg['teleport'], tsh_path=self._config.get('tsh_path', ''))
+        try:
+            if teleport.is_logged_in(tele):
+                return lambda: None
+            teleport.start_interactive_login(tele)
+            return lambda: teleport.wait_for_login(tele)
+        except teleport.TeleportError as exc:
+            LOGGER.error('Teleport login failed for %s: %s', prof_name, exc)
+            self._profile_errors[prof_name] = str(exc)
+            self._repopulate_tree()
+            QMessageBox.critical(self, 'Teleport', str(exc))
+            return None
 
     def _start_profile_manual(self, prof_name: str) -> None:
         """Start a profile from a manual button click.
@@ -1690,10 +1730,15 @@ class MainWindow(QMainWindow):
             return
         if not _is_reconnect and self._is_profile_running(prof_name):
             return
+        wait_login: Optional[Callable[[], None]] = None
         if not _is_reconnect:
             cfg = self._ensure_passphrase(prof_name, cfg)
             if cfg is None:
                 return
+            if cfg.get('teleport'):
+                wait_login = self._ensure_teleport_session(prof_name, cfg)
+                if wait_login is None:
+                    return
 
         def host_key_callback(hostname: str, key_type: str, fingerprint: str) -> str:
             ctx: dict = {'event': threading.Event(), 'decision': 'reject'}
@@ -1710,6 +1755,8 @@ class MainWindow(QMainWindow):
         def worker() -> None:
             try:
                 LOGGER.info('%s %s', 'Reconnecting' if _is_reconnect else 'Starting', prof_name)
+                if wait_login is not None:
+                    wait_login()
                 config = self._make_tunnel_config(prof_name, cfg)
                 self.manager.create_tunnel(
                     config,
@@ -1730,6 +1777,14 @@ class MainWindow(QMainWindow):
                     f"Stored:   {old_fp}\n"
                     f"Received: {new_fp}"
                 )
+            except teleport.TeleportSessionExpired as exc:
+                # No retry loop: reconnecting needs an interactive login the user has to start.
+                LOGGER.error('Failed to start %s: %s', prof_name, exc)
+                self._profile_errors[prof_name] = str(exc)
+                if _is_reconnect:
+                    self._tray_message.emit(
+                        'Teleport session expired',
+                        f'"{prof_name}" cannot reconnect. Start it manually to log in again.')
             except Exception as exc:
                 LOGGER.error('Failed to start %s: %s', prof_name, exc)
                 LOGGER.debug('Failed to start %s', prof_name, exc_info=True)
@@ -1814,6 +1869,12 @@ class MainWindow(QMainWindow):
                         f"Stored:   {old_fp}\n"
                         f"Received: {new_fp}"
                     )
+                except teleport.TeleportSessionExpired as exc:
+                    LOGGER.error('Failed to start %s: %s', name, exc)
+                    self._profile_errors[name] = str(exc)
+                    self._tray_message.emit(
+                        'Teleport session expired',
+                        f'"{name}" was not started. Start it manually to log in again.')
                 except Exception as exc:
                     LOGGER.error('Failed to start %s: %s', name, exc)
                     LOGGER.debug('Failed to start %s', name, exc_info=True)

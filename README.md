@@ -31,11 +31,16 @@ on failure. Credentials are stored encrypted with a master password.
 - Optional master password storage via OS keyring
 - Proxy support (SOCKS5, SOCKS4, HTTP) with optional authentication
 - SSH agent support for passwordless authentication (see below)
+- SSH host key verification (`ssh_known_hosts`): accept once / permanently on first connection, warning when a key changes
+- System tray: minimize to tray, live connection count, start/stop all, disconnect/reconnect notifications
+- Warning when a second instance of the application is launched
+- Teleport connections (via the `tsh` client) for Local, Dynamic and Remote tunnels, with MFA handled by `tsh` (automatic, TOTP code or browser SSO; see below)
 
 ### Requirements
 
 - Python 3.10+
 - Dependencies listed in `requirements.txt`
+- Optional: the Teleport client `tsh`, only for Teleport connections
 
 ### Installation
 
@@ -70,6 +75,31 @@ The following agents are supported transparently via [Paramiko](https://www.para
 
 No additional configuration is needed in the application — as long as your agent
 is running and holds the relevant key, it will be used automatically.
+
+### Teleport support
+
+A profile can use a [Teleport](https://goteleport.com) cluster instead of a plain SSH server.
+Pick **Teleport (tsh)** under *Connection type* in the tunnel dialog and fill in:
+
+- **Cluster** and, if different, the **proxy address** of the Teleport proxy
+- **Teleport user**: your Teleport identity (it may differ from the login on the node)
+- **Node** (the *Host* field) and **Login on node** (the *Username* field)
+- **Login method**: passed to `tsh login --mfa-mode` — *Automatic* (`tsh` decides), *TOTP code* (`otp`) or *Browser (SSO)* (`browser`).
+  The login always runs in a terminal window opened by the application, where `tsh` asks for the password or code
+
+Notes:
+
+- The Teleport client `tsh` must be installed separately and be in the `PATH`
+  (or set `"tsh_path"` in `ssh_tunnel_config.json`). It is not bundled in the executable.
+- When the Teleport session is missing or expired, starting a profile manually asks you to log in.
+  *Start all* and automatic reconnection never open a login prompt: the profile is flagged
+  "Teleport session expired" and a notification is shown. Start it manually to log in again
+  (Teleport certificates last 12 hours by default).
+- A Teleport profile can be the parent of regular SSH profiles (a Dynamic tunnel exposes a local
+  SOCKS5 proxy that its children use, as usual), but it cannot itself be a child or use a proxy.
+- The application never sees your password or code: they are typed in the `tsh` terminal.
+  Teleport hosts are authenticated by the cluster certificate authority, so the
+  `ssh_known_hosts` verification is not used for them.
 
 ### Build a standalone executable
 
@@ -161,11 +191,16 @@ passe maître.
 - Stockage optionnel du mot de passe maître dans le trousseau OS
 - Support proxy (SOCKS5, SOCKS4, HTTP) avec authentification optionnelle
 - Support des agents SSH pour une authentification sans mot de passe (voir ci-dessous)
+- Vérification des clés d'hôte SSH (`ssh_known_hosts`) : acceptation unique ou permanente à la première connexion, alerte si une clé change
+- Zone de notification : réduction dans la zone, nombre de connexions en direct, tout démarrer / tout arrêter, notifications de déconnexion et de reconnexion
+- Avertissement au lancement d'une seconde instance de l'application
+- Connexions Teleport (via le client `tsh`) pour les tunnels local, dynamique et distant, avec MFA gérée par `tsh` (automatique, code TOTP ou SSO dans le navigateur ; voir ci-dessous)
 
 ### Prérequis
 
 - Python 3.10+
 - Dépendances listées dans `requirements.txt`
+- Optionnel : le client Teleport `tsh`, uniquement pour les connexions Teleport
 
 ### Installation
 
@@ -201,6 +236,31 @@ Les agents suivants sont supportés de manière transparente via [Paramiko](http
 
 Aucune configuration supplémentaire n'est nécessaire dans l'application — tant que
 votre agent est actif et contient la clé concernée, il sera utilisé automatiquement.
+
+### Support de Teleport
+
+Un profil peut passer par un cluster [Teleport](https://goteleport.com) au lieu d'un serveur SSH classique.
+Choisissez **Teleport (tsh)** dans *Connection type* du dialogue de tunnel, puis renseignez :
+
+- le **cluster** et, s'il est différent, l'**adresse du proxy** Teleport
+- l'**utilisateur Teleport** : votre identité Teleport (peut différer du login sur le nœud)
+- le **nœud** (champ *Host*) et le **login sur le nœud** (champ *Username*)
+- la **méthode de connexion**, transmise à `tsh login --mfa-mode` : *Automatic* (`tsh` décide), *TOTP code* (`otp`) ou *Browser (SSO)* (`browser`).
+  La connexion se fait toujours dans une fenêtre de terminal ouverte par l'application, où `tsh` demande le mot de passe ou le code
+
+Remarques :
+
+- Le client `tsh` doit être installé séparément et accessible dans le `PATH`
+  (ou renseigné via `"tsh_path"` dans `ssh_tunnel_config.json`). Il n'est pas inclus dans l'exécutable.
+- Si la session Teleport est absente ou expirée, le démarrage manuel d'un profil demande de se reconnecter.
+  *Start all* et la reconnexion automatique n'ouvrent jamais de fenêtre de connexion : le profil est marqué
+  « Teleport session expired » et une notification s'affiche. Relancez-le manuellement pour vous reconnecter
+  (les certificats Teleport durent 12 heures par défaut).
+- Un profil Teleport peut être le parent de profils SSH classiques (un tunnel dynamique expose un proxy
+  SOCKS5 local que ses enfants utilisent, comme d'habitude), mais il ne peut pas être enfant ni utiliser de proxy.
+- L'application ne voit jamais votre mot de passe ni votre code : ils sont saisis dans le terminal de `tsh`.
+  Les hôtes Teleport sont authentifiés par l'autorité de certification du cluster : la vérification
+  `ssh_known_hosts` ne s'applique pas à eux.
 
 ### Compiler un exécutable autonome
 

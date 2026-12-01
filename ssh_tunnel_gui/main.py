@@ -15,7 +15,7 @@ _IPC_NAME = 'ssh_tunnel_gui_instance'
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog='ssh_tunnel_gui', add_help=False)
-    parser.add_argument('--version', action='version', version=f'SSH Tunnel GUI {__version__}')
+    parser.add_argument('--version', action='version', version=f'SSH Tunnel GUI v{__version__}')
     parser.parse_known_args()
 
     app = QApplication(sys.argv)
